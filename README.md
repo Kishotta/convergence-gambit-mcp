@@ -43,6 +43,7 @@ accepted leak".
 | `create_background` | A background from the Background template, linking its Origin feat.    |
 | `create_species`    | A species from the Species template, one section per trait.            |
 | `edit_page`         | Insert, replace and delete blocks in one page tab of an existing article. |
+| `edit_tags`         | Add, remove, replace or set tags on one article or a group.             |
 
 The create tools are specific on purpose: each knows one kind of article,
 its template, its tags and where its content goes. `create_magic_item` puts
@@ -67,6 +68,15 @@ from the text: content is secret when it is put inside a secret block or
 sent with `secret: true`, and the result says which layer each piece
 landed in. A batch is not atomic; it is checked as a whole before the
 first write, then applies in order and stops at the first failure.
+
+`edit_tags` works on a list of ids, the articles carrying given tags, a
+branch of the tree, or a combination. It previews unless called with
+`apply: true`, and reports what each article gains and loses, which is the
+only record for undoing a change. Writes are paced under the API limit,
+50 articles per call by default; repeating the same call continues. An
+article whose tags change mid-call is skipped, not overwritten. A rename
+covers templates only with `includeTemplates`, and never covers tag
+collections or the names built into the create tools.
 
 ## Setup (day one)
 
@@ -237,7 +247,7 @@ To exercise the cron locally, with `npm run dev` already running:
    SDK, plus the read tools above. Needs `npx wrangler secret put LK_API_KEY`
    (an ADMIN-role project key; `LK_PROJECT_ID` optional).
 5. **Charter-aware write tools** _(started)_ — `create_magic_item`, the
-   six player-option tools, the block-level `edit_page` and a small
+   six player-option tools, the block-level `edit_page`, `edit_tags` and a small
    markdown→blocks converter (`src/wiki/compose.ts`, tables included)
    exist. `edit_page` does not yet move blocks or write images or
    infobox rows. Still to come: `create_npc_article`, `create_location_article`, `stage_reveal`.

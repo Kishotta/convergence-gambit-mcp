@@ -16,8 +16,8 @@
  *   - list_tags       tag usage, with a player-safety count per tag
  *   - get_page_blocks raw block JSON, for debugging and write-tool planning
  *
- * Write-side toolset, one charter-aware tool per kind of article, plus a
- * catch-all for the articles that already exist:
+ * Write-side toolset, one charter-aware tool per kind of article, plus two
+ * for articles of any kind that already exist:
  *   - create_magic_item  a new, hidden item from the Magic Item templates
  *   - create_spell, create_class, create_subclass, create_feat,
  *     create_background, create_species
@@ -25,6 +25,8 @@
  *                        unless asked otherwise (src/wiki/spells.ts,
  *                        classes.ts, feats.ts and origins.ts)
  *   - edit_page          insert, replace and delete blocks of a page tab
+ *   - edit_tags          add, remove, replace or set the tags of one
+ *                        article or a group, previewed first
  *
  * The views take an audience: "dm" (everything, concealed layers marked)
  * or "player" (only what's revealed). See src/wiki/.
@@ -58,6 +60,7 @@ import type { Created } from "./wiki/create";
 import { createFeat, FEAT_CATEGORIES, type FeatCategory } from "./wiki/feats";
 import { createBackground, createSpecies } from "./wiki/origins";
 import { createSpell, SCHOOLS } from "./wiki/spells";
+import { editTags } from "./wiki/tags";
 import { articleView, searchView, taggedView, tagsView, templatesView, treeView } from "./wiki/views";
 
 /**
@@ -118,6 +121,25 @@ const audience = z
         '"dm" (default): everything, with hidden tabs, secret blocks and hidden properties marked. ' +
             '"player": only what players can currently see, for reveal-layer checks.',
     );
+
+const tagName = z.string().trim().min(1).max(100);
+
+/** How edit_tags names the articles it changes. */
+const selection = {
+    resourceIds: z
+        .array(z.string().min(1))
+        .min(1)
+        .max(1000)
+        .optional()
+        .describe("These articles. With `tagged` or `under`, only those of them that also match."),
+    tagged: z.array(tagName).min(1).optional().describe("Articles carrying these tags, ignoring case."),
+    match: z.enum(["any", "all"]).default("all").describe("Whether `tagged` needs any or all of its tags."),
+    under: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Everything below this resource at any depth, but not the resource itself."),
+};
 
 export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, Props> {
     server = new McpServer({
@@ -311,7 +333,8 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
             "create_spell",
             "WRITES to the wiki: creates a spell article in 5.5e / Spells from the Spell template, with its stats " +
                 "in the template's infobox, and returns it as read_article would. Tags are set for you: Spell, its " +
-                "components, school, classes, Ritual and Concentration. The class tags are what put the spell on " +
+                "level (Cantrip, or Level 1 to Level 9), components, school, classes, Ritual and Concentration. " +
+                "The class tags are what put the spell on " +
                 "each class's Spell List tab, so list every class that can learn it. Feed it the spell as the " +
                 "source prints it: the stat block into the fields, the rest into `description`. " +
                 OPTION_MARKDOWN +
@@ -602,6 +625,71 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
                         blockIds: true,
                     });
                     return text(`${report}\n\n---\n\n${article}`);
+                }),
+        );
+
+        this.server.tool(
+            "edit_tags",
+            "WRITES to the wiki when `apply` is true; otherwise only previews. Changes the tags of one " +
+                "article or a group, selected with resourceIds, tagged or under (when combined, all must " +
+                "hold). `add`, `remove` and `replace` can be combined and leave every other tag alone; `set` " +
+                "overrides the whole list. To swap a tag on some articles, select them and use `replace`. To " +
+                "rename a tag everywhere, do the same with `tagged` set to the old name and " +
+                "includeTemplates true. Tags match ignoring case; to fix a tag's case, replace it with the " +
+                "right spelling. " +
+                "Preview first and check the result before applying. It lists what each article gains and " +
+                "loses, and notes tags new to the wiki, tags players would see for the first time (charter " +
+                "§6: any tag on a visible article must be player-safe), and templates that still carry a " +
+                "tag being taken away. Tag collections do not follow a rename. " +
+                "Writes are paced, so 50 articles take 30 seconds or more, and stop at the first failure. " +
+                "Repeat the same call to continue; finished articles aren't changed again. An article whose " +
+                "tags change mid-call is skipped. There is no undo: the gains and losses in the result are " +
+                "what you would need to reverse a change.",
+            {
+                ...selection,
+                includeTemplates: z
+                    .boolean()
+                    .default(false)
+                    .describe(
+                        "When selecting by `tagged` alone, include templates, so articles made from them get the " +
+                            "change too. resourceIds and `under` can select templates without this.",
+                    ),
+                add: z
+                    .array(tagName)
+                    .max(50)
+                    .default([])
+                    .describe("Added where missing. Check list_tags for existing vocabulary."),
+                remove: z.array(tagName).max(50).default([]).describe("Removed where present."),
+                replace: z
+                    .array(z.object({ from: tagName, to: tagName }))
+                    .max(50)
+                    .default([])
+                    .describe("On articles carrying `from`, `to` takes its place. Other articles are left alone."),
+                set: z
+                    .array(tagName)
+                    .max(50)
+                    .optional()
+                    .describe("The complete new list; can't be combined with the others. [] clears every tag."),
+                apply: z.boolean().default(false).describe("false (default): preview only. true: write the changes."),
+                limit: z
+                    .number()
+                    .int()
+                    .min(1)
+                    .max(100)
+                    .default(50)
+                    .describe("The most articles to write in this call. Lower it if calls fail or time out."),
+            },
+            async ({ add, remove, replace, set, apply, limit, ...selection }) =>
+                guard(async () => {
+                    // Tags are written as whole lists, so plan from current ones, not the cached index.
+                    this.indexCache = undefined;
+                    try {
+                        const change = { add, remove, replace, set };
+                        return text(await editTags(this.lk, await this.index(), { selection, change, apply, limit }));
+                    } finally {
+                        // Even a call that failed partway may have changed tags.
+                        if (apply) this.indexCache = undefined;
+                    }
                 }),
         );
     }
