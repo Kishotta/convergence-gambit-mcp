@@ -13,7 +13,8 @@
  * to the class article's own spelling; a class with no article yet is still
  * tagged, and the result says so. The template's own tags (all three
  * components) are replaced, never merged, so a spell is tagged only with the
- * components it has.
+ * components it has. Its level is a tag too, "Cantrip" or "Level 1" to
+ * "Level 9", so spells can be filtered by level.
  */
 
 import type { LegendKeeperClient } from "../lk/types";
@@ -99,6 +100,7 @@ export async function createSpell(lk: LegendKeeperClient, index: ResourceIndex, 
         parent,
         tags: uniqueTags([
             SPELL_TAG,
+            levelTag(input.level),
             input.verbal && "Verbal",
             input.somatic && "Somatic",
             material && "Material",
@@ -127,6 +129,11 @@ export async function createSpell(lk: LegendKeeperClient, index: ResourceIndex, 
         }),
     });
     return { id: created.id, notes: [...notes, ...created.notes] };
+}
+
+/** "Cantrip", "Level 1", "Level 2" … */
+function levelTag(level: number): string {
+    return level === 0 ? "Cantrip" : `Level ${level}`;
 }
 
 /** "Cantrip", "1st", "2nd", "3rd", "4th" … as the existing spells write it. */
