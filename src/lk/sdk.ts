@@ -13,11 +13,19 @@ import type {
     Block,
     BlockPlacement,
     DocumentBlocks,
+    DocumentChanges,
+    DocumentCreate,
     ImageContentType,
     LegendKeeperClient,
+    LKDocument,
     MapFeature,
+    PropertyCreate,
+    PropertyHost,
+    PropertyUpdate,
     Resource,
+    ResourceChanges,
     ResourceListItem,
+    ResourceMove,
     SearchResult,
     TimelineEvent,
     TimelineLane,
@@ -139,13 +147,98 @@ export class SdkLegendKeeperClient implements LegendKeeperClient {
         return this.call(() => this.lk.resources.create({ projectId: this.projectId }, params));
     }
 
-    async updateResource(
-        resourceId: string,
-        changes: { tags?: string[]; isHidden?: boolean },
-    ): Promise<Resource> {
+    async updateResource(resourceId: string, changes: ResourceChanges): Promise<Resource> {
         return this.call(() =>
             this.lk.resources.update({ projectId: this.projectId, resourceId }, changes),
         );
+    }
+
+    async moveResource(resourceId: string, move: ResourceMove): Promise<Resource> {
+        return this.call(() => this.lk.resources.move({ projectId: this.projectId, resourceId }, move));
+    }
+
+    async deleteResource(resourceId: string, cascade: boolean): Promise<void> {
+        await this.call(() => this.lk.resources.delete({ projectId: this.projectId, resourceId }, { cascade }));
+    }
+
+    async restoreResource(resourceId: string): Promise<Resource> {
+        return this.call(() => this.lk.resources.restore({ projectId: this.projectId, resourceId }));
+    }
+
+    async createDocument(resourceId: string, doc: DocumentCreate): Promise<LKDocument> {
+        return this.call(() => this.lk.documents.create({ projectId: this.projectId, resourceId }, doc));
+    }
+
+    async updateDocument(resourceId: string, documentId: string, changes: DocumentChanges): Promise<LKDocument> {
+        return this.call(() =>
+            this.lk.documents.update({ projectId: this.projectId, resourceId, documentId }, changes),
+        );
+    }
+
+    async deleteDocument(resourceId: string, documentId: string): Promise<void> {
+        await this.call(() => this.lk.documents.delete({ projectId: this.projectId, resourceId, documentId }));
+    }
+
+    async createProperty(
+        host: PropertyHost,
+        property: PropertyCreate,
+        ifMatch?: string,
+    ): Promise<{ id: string; version?: string }> {
+        return this.call(async () => {
+            if ("infoboxId" in host) {
+                const { resourceId, documentId, infoboxId: blockId } = host;
+                const created = await this.lk.blocks.createProperty(
+                    { projectId: this.projectId, resourceId, documentId, blockId },
+                    { ...property, ifMatch },
+                );
+                if (!created.id) throw new Error("The new property came back without an id");
+                return { id: created.id, version: created.version };
+            }
+            const created = await this.lk.properties.create(
+                { projectId: this.projectId, resourceId: host.resourceId },
+                property,
+            );
+            if (!created.id) throw new Error("The new property came back without an id");
+            return { id: created.id };
+        });
+    }
+
+    async updateProperty(
+        host: PropertyHost,
+        propertyId: string,
+        changes: PropertyUpdate,
+        ifMatch?: string,
+    ): Promise<{ version?: string }> {
+        return this.call(async () => {
+            if ("infoboxId" in host) {
+                const { resourceId, documentId, infoboxId: blockId } = host;
+                const updated = await this.lk.blocks.updateProperty(
+                    { projectId: this.projectId, resourceId, documentId, blockId, propertyId },
+                    { ...changes, ifMatch },
+                );
+                return { version: updated.version };
+            }
+            await this.lk.properties.update(
+                { projectId: this.projectId, resourceId: host.resourceId, propertyId },
+                changes,
+            );
+            return {};
+        });
+    }
+
+    async deleteProperty(host: PropertyHost, propertyId: string, ifMatch?: string): Promise<{ version?: string }> {
+        return this.call(async () => {
+            if ("infoboxId" in host) {
+                const { resourceId, documentId, infoboxId: blockId } = host;
+                const deleted = await this.lk.blocks.deleteProperty(
+                    { projectId: this.projectId, resourceId, documentId, blockId, propertyId },
+                    { ifMatch },
+                );
+                return { version: (deleted as { version?: string } | undefined)?.version };
+            }
+            await this.lk.properties.delete({ projectId: this.projectId, resourceId: host.resourceId, propertyId });
+            return {};
+        });
     }
 
     async assignBlockIds(resourceId: string, documentId: string): Promise<void> {
@@ -230,6 +323,22 @@ export class SdkLegendKeeperClient implements LegendKeeperClient {
         await this.call(() =>
             this.lk.blocks.delete({ projectId: this.projectId, resourceId, documentId, blockId }, { ifMatch }),
         );
+    }
+
+    async moveBlock(
+        resourceId: string,
+        documentId: string,
+        blockId: string,
+        at: BlockPlacement,
+        ifMatch?: string,
+    ): Promise<{ version: string }> {
+        return this.call(async () => {
+            const moved = await this.lk.blocks.move(
+                { projectId: this.projectId, resourceId, documentId, blockId },
+                { ...at, ifMatch },
+            );
+            return { version: moved.version };
+        });
     }
 
     /**

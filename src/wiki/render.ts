@@ -45,6 +45,8 @@ type BlockOf<K extends Block["kind"]> = Extract<Block, { kind: K }>;
 export const HIDDEN = "⟨hidden from players⟩";
 export const SECRET_HEADING = "🔒 **SECRET BLOCK**";
 export const BLOCK_MARKER = /⟦[^⟧\n]*⟧/;
+/** Starts the mark of a property's id, as opposed to a block's: edit_properties addresses it, not edit_page. */
+export const PROPERTY_MARK = "property ";
 
 export function renderBlocks(blocks: Block[] | undefined, ctx: RenderContext): string {
     return (blocks ?? [])
@@ -145,10 +147,14 @@ function renderBlock(block: Block, ctx: RenderContext): string {
  */
 export function renderProperty(prop: PropertyBlock, ctx: RenderContext): string {
     if (prop.isHidden && ctx.audience === "player") return "";
+    // With block ids on, the property itself is marked, for edit_properties.
+    const mark = ctx.blockIds && prop.id ? `⟦${PROPERTY_MARK}${prop.id}⟧\n` : "";
     const render = () => {
         const title =
-            `**${prop.title ?? capitalize(prop.kind)}**` + (prop.isHidden ? ` 🔒 hidden property` : "");
-        return `${title}\n${propertyBody(prop, ctx)}`;
+            `**${prop.title ?? capitalize(prop.kind)}**` +
+            (mark ? ` (${prop.kind}${prop.isTitleHidden ? ", title not shown" : ""})` : "") +
+            (prop.isHidden ? ` 🔒 hidden property` : "");
+        return `${mark}${title}\n${propertyBody(prop, ctx)}`;
     };
     // A property's content is addressed through the property, not as blocks of the page.
     return unmarked(ctx, () => (prop.isHidden ? concealed(ctx, render) : render()));

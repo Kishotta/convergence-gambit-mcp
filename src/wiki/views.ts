@@ -62,7 +62,12 @@ export async function articleView(
     const properties = resource.properties
         .map((prop) => renderProperty(prop, ctx))
         .filter((out) => out !== "");
-    if (properties.length) sections.push(`## Sidebar properties\n\n${properties.join("\n\n")}`);
+    if (properties.length) {
+        const how = blockIds ? "Edit these with edit_properties and no documentId.\n\n" : "";
+        sections.push(`## Sidebar properties\n\n${how}${properties.join("\n\n")}`);
+    } else if (blockIds) {
+        sections.push("## Sidebar properties\n\nNone. edit_properties can add some.");
+    }
 
     const tabs = [...resource.documents].sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
     const selected = documentId ? tabs.filter((doc) => doc.id === documentId) : tabs;
@@ -123,7 +128,12 @@ async function tabBody(
                 content = await lk.getDocumentBlocks(resourceId, doc.id);
             }
             const body = inTab(doc, ctx, () => renderBlocks(content.blocks, ctx) || "(empty)");
-            return `Document version \`${content.version}\`, for edit_page. Each ⟦…⟧ line is the id of the block under it, not content.\n\n${body}`;
+            return (
+                `Document version \`${content.version}\`, for edit_page and edit_properties. Each ⟦…⟧ line is ` +
+                "the id of the block under it, not content. Inside an infobox, ⟦property …⟧ lines mark its " +
+                "properties: edit them with edit_properties, giving this tab and the infobox's block id.\n\n" +
+                body
+            );
         }
         case "map": {
             const features = await lk.listMapFeatures(resourceId, doc.id);
