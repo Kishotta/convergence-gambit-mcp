@@ -4,12 +4,13 @@ Bespoke, single-tenant MCP server connecting Claude to the campaign's
 LegendKeeper wiki. Two clients, one project, design philosophy baked into
 source. No multi-tenancy, no database, no apologies.
 
-**Current state: read-side tools against the live LegendKeeper v3 API,
-behind GitHub OAuth.** Reads go through the official `@legendkeeper/sdk`
+**Current state: read and write tools against the live LegendKeeper v3
+API, behind GitHub OAuth.** Calls go through the official `@legendkeeper/sdk`
 behind the `LegendKeeperClient` seam; without an `LK_API_KEY` an
 in-memory fake answers instead. Every tool sits behind OAuth (see
 "Authentication" below) — only GitHub account `Kishotta` is ever issued a
-token. Write tools come next, designed from what the read tools teach us.
+token. The write side has charter-aware create tools for specific kinds
+of article, and small general tools for everything else.
 
 ## Read-side toolset
 
@@ -42,8 +43,15 @@ accepted leak".
 | `create_feat`       | A feat in 5.5e / Feats, tagged by category (Origin Feat, General Feat …). |
 | `create_background` | A background from the Background template, linking its Origin feat.    |
 | `create_species`    | A species from the Species template, one section per trait.            |
-| `edit_page`         | Insert, replace and delete blocks in one page tab of an existing article. |
+| `edit_page`         | Insert, replace, move and delete blocks in one page tab, from markdown or block JSON. |
+| `edit_properties`   | Sidebar properties and infobox rows: add, set text, rows, links or image, retitle, hide, reveal, remove. |
 | `edit_tags`         | Add, remove, replace or set tags on one article or a group.             |
+| `edit_article`      | Rename, aliases, move or reorder in the tree, map-pin icon, banner, hide or reveal. |
+| `edit_tabs`         | Add, rename, hide, reveal and delete an article's tabs.                 |
+| `create_article`    | Any other kind of article, from a template or blank, hidden by default. |
+| `delete_article`    | Move an article (and, with `cascade`, its subtree) to the trash.        |
+| `restore_article`   | Bring a trashed article back.                                           |
+| `upload_image`      | Copy a web image into the asset library, for image blocks.              |
 
 The create tools are specific on purpose: each knows one kind of article,
 its template, its tags and where its content goes. `create_magic_item` puts
@@ -68,6 +76,23 @@ from the text: content is secret when it is put inside a secret block or
 sent with `secret: true`, and the result says which layer each piece
 landed in. A batch is not atomic; it is checked as a whole before the
 first write, then applies in order and stops at the first failure.
+Markdown covers running text; for anything it can't express (a new
+infobox, a layout with columns, a key-value block, an image) an insert or
+replace takes `blocks` as JSON instead, in the shape `get_page_blocks`
+prints. A `move` relocates a block with everything in it, ids intact.
+
+The general tools are the small pieces the create tools are built from,
+for the cases no kind-specific tool covers. An infobox is one block whose
+rows are *properties*, so `edit_page` can't reach inside it: with
+`blockIds`, `read_article` marks each property `⟦property id⟧`, and
+`edit_properties` edits them, on the sidebar (no version to guard) or in
+an infobox (guarded by its tab's version, like `edit_page`). Key-value
+rows are set by key. `edit_article`, `edit_tabs` and `create_article` cover
+an article's own fields, its tabs and new articles of any kind;
+`create_article` starts them hidden. Every one of them reports
+visibility changes in terms of who can now see what, including what the
+tree implies (a reveal under a hidden ancestor reveals nothing yet). Revealing
+is still the DM's call at the table; the tools only make it explicit.
 
 `edit_tags` works on a list of ids, the articles carrying given tags, a
 branch of the tree, or a combination. It previews unless called with
@@ -249,9 +274,13 @@ To exercise the cron locally, with `npm run dev` already running:
 5. **Charter-aware write tools** _(started)_ — `create_magic_item`, the
    six player-option tools, the block-level `edit_page`, `edit_tags` and a small
    markdown→blocks converter (`src/wiki/compose.ts`, tables included)
-   exist. `edit_page` does not yet move blocks or write images or
-   infobox rows. Still to come: `create_npc_article`, `create_location_article`, `stage_reveal`.
+   exist. Still to come: `create_npc_article`, `create_location_article`, `stage_reveal`.
    Designed from real usage of the tools so far.
+6. **General tools** _(started)_ — smaller, kind-agnostic tools for what
+   the charter-aware ones don't cover: `edit_properties` (sidebar and
+   infobox), `edit_page`'s `move` and JSON blocks, `edit_article`,
+   `edit_tabs`, `create_article`, `delete_article`/`restore_article`,
+   `upload_image`. Next: map pins and regions, timeline events and lanes.
 
 ## What the real API answered
 

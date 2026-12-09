@@ -16,17 +16,25 @@
  *   - list_tags       tag usage, with a player-safety count per tag
  *   - get_page_blocks raw block JSON, for debugging and write-tool planning
  *
- * Write-side toolset, one charter-aware tool per kind of article, plus two
- * for articles of any kind that already exist:
+ * Write-side toolset, one charter-aware tool per kind of article, plus
+ * small general ones for articles of any kind:
  *   - create_magic_item  a new, hidden item from the Magic Item templates
  *   - create_spell, create_class, create_subclass, create_feat,
  *     create_background, create_species
  *                        player options in the 5.5e rules branch, visible
  *                        unless asked otherwise (src/wiki/spells.ts,
  *                        classes.ts, feats.ts and origins.ts)
- *   - edit_page          insert, replace and delete blocks of a page tab
+ *   - edit_page          insert, replace, move and delete blocks of a page
+ *                        tab, from markdown or block JSON
+ *   - edit_properties    sidebar properties and infobox rows
  *   - edit_tags          add, remove, replace or set the tags of one
  *                        article or a group, previewed first
+ *   - edit_article       name, aliases, place in the tree, icon, banner,
+ *                        hidden or revealed
+ *   - edit_tabs          add, rename, hide, reveal and delete tabs
+ *   - create_article     any other kind of article, from a template or blank
+ *   - delete_article, restore_article   the trash, both ways
+ *   - upload_image       a web image into the asset library
  *
  * The views take an audience: "dm" (everything, concealed layers marked)
  * or "player" (only what's revealed). See src/wiki/.
@@ -53,10 +61,20 @@ import type { Env } from "./env";
 import { createLegendKeeperClient } from "./lk/client";
 import type { LegendKeeperClient } from "./lk/types";
 import { ResourceIndex } from "./wiki/index";
-import { editPage } from "./wiki/edit";
+import { editPage, type EditOperation } from "./wiki/edit";
 import { createMagicItem, ITEM_KINDS, RARITIES, type ItemKind } from "./wiki/items";
 import { CASTERS, createClass, createSubclass, type Caster } from "./wiki/classes";
-import type { Created } from "./wiki/create";
+import { fetchImage, type Created } from "./wiki/create";
+import {
+    createArticle,
+    deleteArticle,
+    editArticle,
+    editTabs,
+    ICON_SHAPES,
+    restoreArticle,
+    TAB_TYPES,
+} from "./wiki/articles";
+import { editProperties, PROPERTY_KINDS } from "./wiki/properties";
 import { createFeat, FEAT_CATEGORIES, type FeatCategory } from "./wiki/feats";
 import { createBackground, createSpecies } from "./wiki/origins";
 import { createSpell, SCHOOLS } from "./wiki/spells";
@@ -553,7 +571,21 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
         );
 
         const blockId = z.string().min(1).max(256);
-        const markdown = z.string().min(1).describe("Markdown, written as read_article prints page text.");
+        const markdown = z
+            .string()
+            .min(1)
+            .optional()
+            .describe("Markdown, written as read_article prints page text. Give this or `blocks`.");
+        const blocks = z
+            .array(z.record(z.string(), z.unknown()))
+            .min(1)
+            .max(50)
+            .optional()
+            .describe(
+                "Instead of markdown: blocks as JSON, in the shape get_page_blocks prints, for what markdown can't " +
+                    "say (an infobox, a layout with columns, a key-value block, a text field, an image whose url " +
+                    "is from upload_image). Ids are dropped on insert, so a block copied from a read gets new ones.",
+            );
         this.server.tool(
             "edit_page",
             "WRITES to the wiki: inserts, replaces and deletes blocks in one page tab of an existing " +
@@ -567,8 +599,11 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
                 "**Error:** makes a callout), `---`, **bold**, *italic*, ~~strike~~, `code`, links, and " +
                 "mentions as [Name](lk:resourceId), and pipe tables (| a | b |, with a | --- | line under the " +
                 "header row). One markdown may hold several blocks. A list or table has one id: change an " +
-                "item or a cell by replacing the whole list or table. Images and infoboxes can be deleted " +
-                "or left alone, not written. " +
+                "item or a cell by replacing the whole list or table. " +
+                "For anything markdown can't express (a new infobox, a layout, a key-value block, an image) " +
+                "pass `blocks` as JSON instead, in get_page_blocks' shape. The rows of an existing infobox are " +
+                "properties, not blocks: change them with edit_properties. `move` moves a block with all it " +
+                "holds, keeping its ids. " +
                 "SECRECY is never read from the text. An insert is secret when placed in or beside the " +
                 "contents of a secret block (give the secret block's id as `parent`), or when `secret` is " +
                 "true, which wraps it in a new secret block; otherwise players can read it. A replace " +
@@ -584,6 +619,7 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
                             z.object({
                                 op: z.literal("insert"),
                                 markdown,
+                                blocks,
                                 after: blockId.optional().describe("Insert after this block."),
                                 before: blockId.optional().describe("Insert before this block."),
                                 parent: blockId
@@ -598,12 +634,25 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
                                 op: z.literal("replace"),
                                 blockId,
                                 markdown,
+                                blocks,
                                 secret: z
                                     .boolean()
                                     .optional()
                                     .describe(
                                         "Omit to keep the block's secrecy. true: a visible block becomes a secret " +
                                             "block. false: a secret block becomes player-facing text (a reveal).",
+                                    ),
+                            }),
+                            z.object({
+                                op: z.literal("move"),
+                                blockId: blockId.describe("Moved with everything inside it."),
+                                after: blockId.optional().describe("Move it after this block."),
+                                before: blockId.optional().describe("Move it before this block."),
+                                parent: blockId
+                                    .optional()
+                                    .describe(
+                                        "Move it in as the last child of this container. Moving into a secret " +
+                                            "block hides it; moving out of one reveals it, and is reported as a reveal.",
                                     ),
                             }),
                             z.object({
@@ -618,7 +667,13 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
             async ({ resourceId, documentId, version, operations }) =>
                 guard(async () => {
                     const index = await this.index();
-                    const report = await editPage(this.lk, index, { resourceId, documentId, version, operations });
+                    const report = await editPage(this.lk, index, {
+                        resourceId,
+                        documentId,
+                        version,
+                        // The API validates JSON blocks; a wrong shape comes back as its error.
+                        operations: operations as EditOperation[],
+                    });
                     const article = await articleView(this.lk, index, resourceId, {
                         audience: "dm",
                         documentId,
@@ -692,14 +747,311 @@ export class ConvergenceGambitMCP extends McpAgent<Env, Record<string, never>, P
                     }
                 }),
         );
+
+        this.registerGeneralTools();
+    }
+
+    /**
+     * The small, general write tools: properties and infoboxes, article
+     * metadata, tabs, generic creation, the trash, and images. They know no
+     * kind of article; the charter shows up as explicit secrecy and
+     * visibility, and a report of who can see what was written.
+     */
+    private registerGeneralTools() {
+        const propertyId = z.string().min(1).max(256).describe("A ⟦property id⟧ from read_article with blockIds.");
+        const rowValues = z
+            .array(
+                z.object({
+                    key: z.string().trim().min(1).max(256),
+                    value: z
+                        .string()
+                        .max(100_000)
+                        .nullable()
+                        .describe("One line of inline markdown (bold, italic, links, [Name](lk:id) mentions). null removes the row."),
+                }),
+            )
+            .min(1)
+            .max(256);
+        const webImage = z.string().url().regex(/^https?:\/\//, "must be an http(s) URL");
+        const linkIds = z.array(z.string().min(1)).max(256).describe("Article ids, in order.");
+
+        this.server.tool(
+            "edit_properties",
+            "WRITES to the wiki: changes the properties of an article's sidebar, or the rows of an infobox on one " +
+                "of its page tabs (an infobox's rows ARE properties; edit_page can't reach inside one). First call " +
+                "read_article with blockIds: it marks each property ⟦property id⟧ and gives each tab's version. " +
+                "For the sidebar give only resourceId. For an infobox give documentId (its tab), infoboxId (its " +
+                "⟦block id⟧) and that tab's version. Kinds: text (rich text, as markdown), rows (key: value lines, " +
+                "like Type: Tavern), links (a list of articles), image. `set_rows` merges by key, ignoring case: " +
+                "named rows are set or added, null removes one, others are kept (or `replaceAll`). Every operation " +
+                "reports who can read the result; a property is player-facing unless `hidden`, or unless its " +
+                "article, tab or an enclosing secret block is hidden. Operations apply in order and stop at the " +
+                "first failure; mistakes in the request are caught before anything is written. Returns the report " +
+                "and the article as it now stands.",
+            {
+                resourceId: z.string().describe("The article."),
+                documentId: z.string().optional().describe("For an infobox: the page tab it is on."),
+                infoboxId: z.string().optional().describe("For an infobox: its block id."),
+                version: z.string().optional().describe("For an infobox: the tab's document version."),
+                operations: z
+                    .array(
+                        z.discriminatedUnion("op", [
+                            z.object({
+                                op: z.literal("add"),
+                                kind: z.enum(PROPERTY_KINDS),
+                                title: z.string().trim().min(1).max(256),
+                                markdown: z.string().min(1).optional().describe("For text."),
+                                rows: rowValues.optional().describe("For rows."),
+                                resourceIds: linkIds.optional().describe("For links."),
+                                imageUrl: webImage.optional().describe("For image: a web image, copied into the asset library."),
+                                alt: z.string().max(500).optional().describe("For image: its alt text."),
+                                hidden: z.boolean().optional().describe("true: a hidden property, DM only."),
+                                titleHidden: z.boolean().optional().describe("true: don't show the title above it."),
+                                after: propertyId.optional().describe("Place it after this property. Default: last."),
+                                before: propertyId.optional().describe("Place it before this property."),
+                            }),
+                            z.object({ op: z.literal("set_text"), propertyId, markdown: z.string().min(1) }),
+                            z.object({
+                                op: z.literal("set_rows"),
+                                propertyId,
+                                rows: rowValues,
+                                replaceAll: z
+                                    .boolean()
+                                    .optional()
+                                    .describe("true: these rows, in this order, become the whole list."),
+                            }),
+                            z.object({ op: z.literal("set_links"), propertyId, resourceIds: linkIds }),
+                            z.object({
+                                op: z.literal("set_image"),
+                                propertyId,
+                                imageUrl: webImage,
+                                alt: z.string().max(500).optional(),
+                            }),
+                            z.object({
+                                op: z.literal("update"),
+                                propertyId,
+                                title: z.string().trim().min(1).max(256).optional(),
+                                titleHidden: z.boolean().optional(),
+                                hidden: z
+                                    .boolean()
+                                    .optional()
+                                    .describe("true hides it from players; false reveals it, reported as a reveal."),
+                            }),
+                            z.object({ op: z.literal("remove"), propertyId }),
+                        ]),
+                    )
+                    .min(1)
+                    .max(50),
+            },
+            async (input) =>
+                guard(async () => {
+                    const index = await this.index();
+                    const report = await editProperties(this.lk, index, input);
+                    const article = await articleView(this.lk, index, input.resourceId, {
+                        audience: "dm",
+                        documentId: input.documentId,
+                        blockIds: true,
+                    });
+                    return text(`${report}\n\n---\n\n${article}`);
+                }),
+        );
+
+        this.server.tool(
+            "edit_article",
+            "WRITES to the wiki: changes an existing article itself, not its content: name, aliases, place in the " +
+                "tree (parentId, and after or before a sibling), map-pin icon, banner image, and whether it is " +
+                "hidden from players. Give only what should change. Tags go through edit_tags; tabs through " +
+                "edit_tabs; content through edit_page and edit_properties. Hiding hides everything below it too. " +
+                "Unhiding under a hidden ancestor reveals nothing until that ancestor is revealed. The report says " +
+                "which happened. Revealing is a table decision (charter §2): do it only when asked.",
+            {
+                resourceId: z.string().describe("The article."),
+                name: z.string().trim().min(1).max(500).optional(),
+                aliases: z
+                    .object({
+                        add: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
+                        remove: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
+                        set: z.array(z.string().trim().min(1).max(256)).max(128).optional().describe("The whole list; [] clears it."),
+                    })
+                    .optional()
+                    .describe("Other names search and auto-linking match."),
+                hidden: z.boolean().optional().describe("true hides it (and its subtree) from players; false reveals it."),
+                parentId: z
+                    .string()
+                    .nullable()
+                    .optional()
+                    .describe("Move it, with everything below it, under this article; null for the top level."),
+                after: z.string().optional().describe("Place it after this sibling (under the new parent, if moving)."),
+                before: z.string().optional().describe("Place it before this sibling."),
+                icon: z
+                    .object({
+                        glyph: z.string().min(1).max(128).optional().describe('A FontAwesome icon name, like "crown" or "beer-mug".'),
+                        color: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional().describe("#RRGGBB, the pin's fill."),
+                        shape: z.enum(ICON_SHAPES).optional(),
+                    })
+                    .optional()
+                    .describe("How it is drawn as a map pin, card and graph node."),
+                bannerImageUrl: webImage
+                    .nullable()
+                    .optional()
+                    .describe("A web image, copied into the asset library and shown as the banner; null turns it off."),
+            },
+            async (input) =>
+                guard(async () => {
+                    try {
+                        return text(await editArticle(this.lk, await this.index(), input));
+                    } finally {
+                        this.indexCache = undefined;
+                    }
+                }),
+        );
+
+        this.server.tool(
+            "edit_tabs",
+            "WRITES to the wiki: adds, renames, hides, reveals and deletes the tabs (documents) of an article. A " +
+                "new tab is a page, map, timeline (time) or board, appended after the others; a page tab may be " +
+                "given its first content as markdown. Charter §2: a hidden tab is DM-only and invisible to players " +
+                "until revealed, which is how an article keeps a visible face and a DM side. A deleted tab goes to " +
+                "the project's trash. Get tab ids from read_article. Operations apply in order; mistakes are caught " +
+                "before anything is written.",
+            {
+                resourceId: z.string().describe("The article."),
+                operations: z
+                    .array(
+                        z.discriminatedUnion("op", [
+                            z.object({
+                                op: z.literal("add"),
+                                name: z.string().trim().min(1).max(500),
+                                type: z.enum(TAB_TYPES).default("page"),
+                                hidden: z.boolean().optional().describe("true: a hidden tab, DM only."),
+                                markdown: z.string().min(1).optional().describe("For a page: its first content."),
+                            }),
+                            z.object({ op: z.literal("rename"), documentId: z.string(), name: z.string().trim().min(1).max(500) }),
+                            z.object({ op: z.literal("hide"), documentId: z.string() }),
+                            z.object({ op: z.literal("reveal"), documentId: z.string() }),
+                            z.object({ op: z.literal("delete"), documentId: z.string() }),
+                        ]),
+                    )
+                    .min(1)
+                    .max(20),
+            },
+            async ({ resourceId, operations }) =>
+                guard(async () => {
+                    try {
+                        const report = await editTabs(this.lk, await this.index(), resourceId, operations);
+                        return text(`${report}\n\n---\n\n${await articleView(this.lk, await this.index(), resourceId, { audience: "dm", blockIds: true })}`);
+                    } finally {
+                        this.indexCache = undefined;
+                    }
+                }),
+        );
+
+        this.server.tool(
+            "create_article",
+            "WRITES to the wiki: creates an article of any kind, from a template or blank, HIDDEN from players " +
+                "unless `hidden` is false. For spells, classes, subclasses, feats, backgrounds, species and magic " +
+                "items use their own create_* tools, which know those shapes. For anything else (a location, NPC, " +
+                "session, folder), read the charter and the relevant article skill first, pick the template that " +
+                "fits (list_templates), create it here, then fill it in with edit_page and edit_properties. Refuses " +
+                "a name the parent already holds, unless allowDuplicate. Returns the new article with block ids, " +
+                "ready to edit.",
+            {
+                name: z.string().trim().min(1).max(500),
+                parentId: z.string().nullable().describe("The article to create it under; null for the top level."),
+                template: z
+                    .string()
+                    .optional()
+                    .describe('A template id, or its name ("Character", or "Magic Item / Consumable" for a nested one). Omit for a blank article.'),
+                tags: z
+                    .array(z.string().trim().min(1).max(100))
+                    .max(50)
+                    .default([])
+                    .describe("Added to the template's own tags. Check list_tags for existing vocabulary."),
+                hidden: z
+                    .boolean()
+                    .default(true)
+                    .describe("Default true: hidden until revealed. false creates it player-visible (if its parent is)."),
+                tabName: z.string().trim().min(1).max(500).default("Overview").describe("Blank only: the first tab's name."),
+                markdown: z.string().min(1).optional().describe("Blank only: the first tab's content."),
+                allowDuplicate: z.boolean().default(false),
+            },
+            async (input) =>
+                guard(async () => {
+                    const created = await createArticle(this.lk, await this.index(), input);
+                    return this.created(created, { blockIds: true });
+                }),
+        );
+
+        this.server.tool(
+            "delete_article",
+            "WRITES to the wiki: moves an article to the trash, with its tabs and properties. restore_article " +
+                "brings it back. Give its exact current name as confirmName, as a check that the id is the one " +
+                "meant. An article with others below it is refused unless cascade, which trashes them too " +
+                "(restore brings them all back). Delete only when asked to.",
+            {
+                resourceId: z.string(),
+                confirmName: z.string().min(1).describe("The article's current name."),
+                cascade: z.boolean().default(false).describe("Also delete everything below it."),
+            },
+            async (input) =>
+                guard(async () => {
+                    try {
+                        return text(await deleteArticle(this.lk, await this.index(), input));
+                    } finally {
+                        this.indexCache = undefined;
+                    }
+                }),
+        );
+
+        this.server.tool(
+            "restore_article",
+            "WRITES to the wiki: brings an article back from the trash, with whatever was deleted along with it. " +
+                "Its visibility is what it was. If its parent is gone it returns at the top level.",
+            { resourceId: z.string().describe("The id delete_article reported.") },
+            async ({ resourceId }) =>
+                guard(async () => {
+                    try {
+                        return text(await restoreArticle(this.lk, resourceId));
+                    } finally {
+                        this.indexCache = undefined;
+                    }
+                }),
+        );
+
+        this.server.tool(
+            "upload_image",
+            "Copies a web image (JPEG, PNG, GIF or WebP, up to 10 MB) into the project's asset library and " +
+                "returns its LegendKeeper URL. Image blocks and image properties accept only such URLs: use it with " +
+                "edit_page's `blocks` ({\"kind\": \"image\", \"url\": …, \"alt\": …}). edit_properties and " +
+                "edit_article take web URLs and do this themselves.",
+            {
+                url: webImage,
+                name: z.string().trim().min(1).max(200).describe("The asset's name in the library."),
+                folder: z
+                    .string()
+                    .trim()
+                    .min(1)
+                    .max(200)
+                    .default("Article Images")
+                    .describe("A top-level asset folder, created if missing."),
+            },
+            async ({ url, name, folder }) =>
+                guard(async () => {
+                    const image = await fetchImage(url).catch((err) => {
+                        throw new Error(String(err instanceof Error ? err.message : err).replace("Nothing was created.", "Nothing was uploaded."));
+                    });
+                    const stored = await this.lk.uploadImage({ ...image, name, folder });
+                    return text(`Uploaded "${name}" to the "${folder}" folder.\n\n- **url:** ${stored.url}\n- **asset id:** ${stored.id}`);
+                }),
+        );
     }
 
     /** A create tool's answer: anything to know about how it went, then the new article. */
-    private async created({ id, notes }: Created) {
+    private async created({ id, notes }: Created, options: { blockIds?: boolean } = {}) {
         // The cached index predates the new article.
         this.indexCache = undefined;
         const index = await this.index();
-        const article = await articleView(this.lk, index, id, { audience: "dm" });
+        const article = await articleView(this.lk, index, id, { audience: "dm", blockIds: options.blockIds });
         const visibility = index.isPlayerVisible(id) ? "Players can see it now." : "It is hidden from players.";
         const list = notes.length ? `\n\nNotes:\n${notes.map((note) => `- ${note}`).join("\n")}` : "";
         return text(`Created. ${visibility}${list}\n\n${article}`);

@@ -3,7 +3,13 @@
  *
  * The catch-all write view, for bringing an article that is incomplete or
  * stale in line with newer notes: insert markdown at a place, replace a
- * block, delete a block. Blocks are named by the ids read_article prints
+ * block, move a block, delete a block. Where markdown can't say what is
+ * wanted (an infobox, a layout, a key-value block, an image), an insert or
+ * replace takes blocks as JSON instead, in the shape get_page_blocks
+ * prints; the API validates them. An inserted JSON block loses its ids, so
+ * one copied from a read is written as new, and a secret block inside
+ * JSON is counted in the report so it is never written unannounced.
+ * Infobox rows are properties, not blocks: see src/wiki/properties.ts. Blocks are named by the ids read_article prints
  * with `blockIds`, and the edit must quote the document version from that
  * read, so it fails rather than overwrite a change made since.
  *
@@ -30,14 +36,23 @@
  * become a visible quote holding the secret, so they are refused.
  */
 
-import type { Block, BlockPlacement, LegendKeeperClient } from "../lk/types";
-import { composeBlocks } from "./compose";
+import type { Block, BlockPlacement, LegendKeeperClient, Run } from "../lk/types";
+import { composeBlocks, composeRuns } from "./compose";
 import type { ResourceIndex } from "./index";
 import { BLOCK_MARKER, HIDDEN, SECRET_HEADING, renderBlocks } from "./render";
 
+/**
+ * What an insert or replace writes: markdown, or blocks as JSON in the
+ * shape get_page_blocks prints, for what markdown can't say (an infobox, a
+ * layout, a key-value block, an image already in the asset library).
+ * Exactly one of the two.
+ */
+export type Content = { markdown?: string; blocks?: Block[] };
+
 export type EditOperation =
-    | { op: "insert"; markdown: string; after?: string; before?: string; parent?: string; secret?: boolean }
-    | { op: "replace"; blockId: string; markdown: string; secret?: boolean }
+    | ({ op: "insert"; after?: string; before?: string; parent?: string; secret?: boolean } & Content)
+    | ({ op: "replace"; blockId: string; secret?: boolean } & Content)
+    | { op: "move"; blockId: string; after?: string; before?: string; parent?: string }
     | { op: "delete"; blockId: string };
 
 export interface EditPageInput {
@@ -61,6 +76,7 @@ interface Located {
 type Step =
     | { op: "insert"; blocks: Block[]; at: BlockPlacement; layer: string }
     | { op: "replace"; target: Located; first: Block; rest: Block[]; layer: string }
+    | { op: "move"; target: Located; at: BlockPlacement; layer: string }
     | { op: "delete"; target: Located };
 
 const NOTHING_WRITTEN = "Nothing was written.";
@@ -93,7 +109,8 @@ export async function editPage(
         );
     }
 
-    const steps = plan(input.operations, locate(page.blocks));
+    const found = locate(page.blocks);
+    const steps = plan(input.operations, found, propertyIds(page.blocks));
 
     /** The old content of a block, for the report: what a replace or delete took away. */
     const was = (block: Block) =>
@@ -130,6 +147,13 @@ export async function editPage(
                     `${i + 1}. Replaced ⟦${id}⟧${ids.length ? `, continuing in ${ids.map((n) => `⟦${n}⟧`).join(" ")}` : ""}: ` +
                         `${step.layer}. It was:\n\n${was(step.target.block)}`,
                 );
+            } else if (step.op === "move") {
+                const id = step.target.block.id!;
+                version = (await lk.moveBlock(resourceId, documentId, id, step.at, version)).version;
+                writes++;
+                const [how, anchor] = Object.entries(step.at).find(([, v]) => v !== undefined)!;
+                const where = how === "parent" ? `into ⟦${anchor}⟧ as its last child` : `${how} ⟦${anchor}⟧`;
+                report.push(`${i + 1}. Moved ⟦${id}⟧ ${where}: ${step.layer}.`);
             } else {
                 const id = step.target.block.id!;
                 await lk.deleteBlock(resourceId, documentId, id, version);
@@ -159,35 +183,43 @@ export async function editPage(
  * blocks, so that a mistake in the request fails before anything is
  * written. Throws on the first operation that can't work.
  */
-function plan(operations: EditOperation[], found: Map<string, Located>): Step[] {
+function plan(operations: EditOperation[], found: Map<string, Located>, properties: Set<string>): Step[] {
     /** Blocks an earlier operation deletes, and blocks it replaces (whose old children are gone) with what replaces them. */
     const deleted = new Set<string>();
     const replaced = new Map<string, Block>();
+    /** Blocks an earlier operation moves: where they and their contents now sit is no longer what `found` says. */
+    const moved = new Set<string>();
 
     return operations.map((operation, i): Step => {
         const fail = (why: string) => new Error(`Operation ${i + 1} (${operation.op}): ${why}. ${NOTHING_WRITTEN}`);
 
         const resolve = (id: string): Located => {
             const located = found.get(id);
+            if (!located && properties.has(id)) {
+                throw fail(`${id} is a property of an infobox, not a block; edit it with edit_properties`);
+            }
             if (!located) throw fail(`there is no block ${id} in this tab`);
             if (deleted.has(id) || located.ancestors.some((a) => deleted.has(a) || replaced.has(a))) {
                 throw fail(`block ${id} is removed by an earlier operation in this call`);
             }
+            if (moved.has(id) || located.ancestors.some((a) => moved.has(a))) {
+                throw fail(`block ${id} is moved by an earlier operation in this call; do this in a call of its own`);
+            }
             return located;
         };
 
-        const compose = (markdown: string): Block[] => {
-            if (markdown.includes(SECRET_HEADING)) {
-                throw fail(
-                    "the markdown holds a rendered secret block, which would be written as a visible quote; " +
-                        "pass the secret's text alone, with `secret: true` or a secret block as `parent`",
-                );
+        const compose = (content: Content): Block[] => {
+            const given = [content.markdown, content.blocks].filter((c) => c !== undefined);
+            if (given.length !== 1) throw fail("give exactly one of `markdown` and `blocks`");
+            if (content.blocks) {
+                if (!content.blocks.length) throw fail("`blocks` is empty");
+                return structuredClone(content.blocks);
             }
-            if (BLOCK_MARKER.test(markdown)) throw fail("the markdown holds a ⟦block id⟧ line, which is not content");
-            // The mark read_article puts after a link players can't follow.
-            const blocks = composeBlocks(markdown.split(` ${HIDDEN}`).join(""));
-            if (!blocks.length) throw fail("the markdown is empty");
-            return blocks;
+            try {
+                return composeForWrite(content.markdown!);
+            } catch (err) {
+                throw fail(err instanceof Error ? err.message : String(err));
+            }
         };
 
         if (operation.op === "delete") {
@@ -196,9 +228,30 @@ function plan(operations: EditOperation[], found: Map<string, Located>): Step[] 
             return { op: "delete", target };
         }
 
+        if (operation.op === "move") {
+            const target = resolve(operation.blockId);
+            const { inSecret, anchor } = placement(operation, resolve, replaced, fail);
+            if (anchor === undefined) throw fail("give one of `after`, `before` and `parent`");
+            if (anchor === operation.blockId || found.get(anchor)!.ancestors.includes(operation.blockId)) {
+                throw fail(`block ${anchor} is the block being moved or inside it`);
+            }
+            moved.add(operation.blockId);
+            // What it holds moves with it, so its layer is decided by where it lands.
+            const isSecret = target.block.kind === "secret";
+            let layer = layerOf(inSecret || isSecret, false);
+            if (isSecret) layer = "SECRET, a secret block, wherever it goes";
+            else if (target.inSecret && !inSecret) layer = `REVEALED, it was inside a secret block. Now ${layer}`;
+            return {
+                op: "move",
+                target,
+                at: { after: operation.after, before: operation.before, parent: operation.parent },
+                layer: layer + containsSecrets("children" in target.block ? ((target.block.children ?? []) as Block[]) : []),
+            };
+        }
+
         if (operation.op === "replace") {
             const target = resolve(operation.blockId);
-            const blocks = compose(operation.markdown);
+            const blocks = compose(operation);
             const wasSecret = target.block.kind === "secret";
             const wrap = wasSecret ? operation.secret !== false : operation.secret === true && !target.inSecret;
             const [first, ...rest] = wrap ? [secret(blocks)] : blocks;
@@ -206,30 +259,96 @@ function plan(operations: EditOperation[], found: Map<string, Located>): Step[] 
             let layer = layerOf(target.inSecret, wrap);
             if (wasSecret && wrap) layer = "SECRET, still a secret block, with new contents";
             else if (wasSecret && !target.inSecret) layer = `REVEALED, it was a secret block. Now ${layer}`;
-            return { op: "replace", target, first, rest, layer };
+            return { op: "replace", target, first, rest, layer: layer + containsSecrets(blocks) };
         }
 
-        const places = [operation.after, operation.before, operation.parent].filter((id) => id !== undefined);
-        if (places.length > 1) throw fail("give at most one of `after`, `before` and `parent`");
-        let inSecret = false;
-        if (operation.parent !== undefined) {
-            const parent = resolve(operation.parent);
-            // As an earlier operation in this call leaves it, which may no longer be a secret block.
-            const block = replaced.get(operation.parent) ?? parent.block;
-            if (!("children" in block)) throw fail(`block ${operation.parent} is a ${block.kind}, which holds no blocks`);
-            inSecret = parent.inSecret || block.kind === "secret";
-        } else if (places.length) {
-            inSecret = resolve(places[0]).inSecret;
-        }
-        const blocks = compose(operation.markdown);
+        const { inSecret } = placement(operation, resolve, replaced, fail);
+        // A new block gets new ids: ids copied from another page or block would collide.
+        const blocks = compose(operation).map(withoutIds);
         const wrap = operation.secret === true && !inSecret;
         return {
             op: "insert",
             blocks: wrap ? [secret(blocks)] : blocks,
             at: { after: operation.after, before: operation.before, parent: operation.parent },
-            layer: layerOf(inSecret, wrap),
+            layer: layerOf(inSecret, wrap) + containsSecrets(blocks),
         };
     });
+}
+
+/** Where an insert or a move puts its blocks, checked, and whether that is inside a secret block. */
+function placement(
+    at: BlockPlacement,
+    resolve: (id: string) => Located,
+    replaced: Map<string, Block>,
+    fail: (why: string) => Error,
+): { inSecret: boolean; anchor?: string } {
+    const places = [at.after, at.before, at.parent].filter((id) => id !== undefined);
+    if (places.length > 1) throw fail("give at most one of `after`, `before` and `parent`");
+    if (at.parent !== undefined) {
+        const parent = resolve(at.parent);
+        // As an earlier operation in this call leaves it, which may no longer be a secret block.
+        const block = replaced.get(at.parent) ?? parent.block;
+        if (!("children" in block)) throw fail(`block ${at.parent} is a ${block.kind}, which holds no blocks`);
+        return { inSecret: parent.inSecret || block.kind === "secret", anchor: at.parent };
+    }
+    if (places.length) return { inSecret: resolve(places[0]).inSecret, anchor: places[0] };
+    return { inSecret: false };
+}
+
+/**
+ * Blocks given as JSON can carry secret blocks of their own. Said in the
+ * report, so a secret is never written without the call saying so.
+ */
+function containsSecrets(blocks: Block[]): string {
+    let count = 0;
+    const walk = (list: Block[]) => {
+        for (const block of list) {
+            if (block.kind === "secret") count++;
+            if ("children" in block && block.children) walk(block.children as Block[]);
+        }
+    };
+    walk(blocks);
+    return count ? `; it holds ${count} secret block(s) of its own, which players can't see` : "";
+}
+
+/** A deep copy with every `id` removed, the block's own and those of what it holds (properties, rows). */
+function withoutIds<T>(value: T): T {
+    if (Array.isArray(value)) return value.map(withoutIds) as T;
+    if (value && typeof value === "object") {
+        return Object.fromEntries(
+            Object.entries(value).filter(([key]) => key !== "id").map(([key, v]) => [key, withoutIds(v)]),
+        ) as T;
+    }
+    return value;
+}
+
+/**
+ * Markdown to blocks, refusing the renderer's own annotations, which are
+ * not content. Throws a reason without a period, for the caller to frame.
+ */
+export function composeForWrite(markdown: string): Block[] {
+    const blocks = composeBlocks(cleanForWrite(markdown));
+    if (!blocks.length) throw new Error("the markdown is empty");
+    return blocks;
+}
+
+/** One line of markdown to runs, with the same refusals, for a key-value row's value. */
+export function composeLineForWrite(markdown: string): Run[] {
+    const lines = cleanForWrite(markdown).split(/\n+/);
+    // A row value holds runs, not blocks: lines are joined with line breaks.
+    return lines.flatMap((line, i) => [...(i ? [{ break: true as const }] : []), ...composeRuns(line)]);
+}
+
+function cleanForWrite(markdown: string): string {
+    if (markdown.includes(SECRET_HEADING)) {
+        throw new Error(
+            "the markdown holds a rendered secret block, which would be written as a visible quote; " +
+                "pass the secret's text alone, with `secret: true` or a secret block as `parent`",
+        );
+    }
+    if (BLOCK_MARKER.test(markdown)) throw new Error("the markdown holds a ⟦id⟧ line, which is not content");
+    // The mark read_article puts after a link players can't follow.
+    return markdown.split(` ${HIDDEN}`).join("");
 }
 
 /** Which reveal layer written content ends up in, said the same way every time. */
@@ -241,6 +360,15 @@ function layerOf(inSecret: boolean, wrapped: boolean): string {
 
 function secret(children: Block[]): Block {
     return { kind: "secret", children };
+}
+
+/** The ids of every infobox property on the page, to point a stray one at edit_properties. */
+function propertyIds(blocks: Block[], ids = new Set<string>()): Set<string> {
+    for (const block of blocks) {
+        if (block.kind === "infobox") for (const row of block.rows) if (row.id) ids.add(row.id);
+        if ("children" in block && block.children) propertyIds(block.children as Block[], ids);
+    }
+    return ids;
 }
 
 /** Every block of the page that has an id, with where it sits. */

@@ -51,6 +51,27 @@ export type Mention = Extract<Run, { mention: unknown }>["mention"];
  */
 export type BlockPlacement = { after?: string; before?: string; parent?: string };
 
+/**
+ * Where a property lives: the resource's sidebar, or an infobox block on one
+ * of its pages. The two share a shape and differ in one thing that matters:
+ * an infobox property is page content, so its writes carry the page's
+ * document version, while a sidebar property has no version to guard with.
+ */
+export type PropertyHost = { resourceId: string } | { resourceId: string; documentId: string; infoboxId: string };
+
+/** A new property: its kind's fields and the envelope, with a place among its siblings. */
+export type PropertyCreate = Schemas["PropertyCreateRequest"];
+/** Changes to a property; only the fields given change. `rows` and `items` replace the whole list. */
+export type PropertyUpdate = Schemas["PropertyUpdateRequest"];
+/** The resource fields edit_article can change. Tags go through edit_tags. */
+export type ResourceChanges = Pick<
+    Schemas["ResourceUpdateParams"],
+    "name" | "tags" | "aliases" | "iconGlyph" | "iconColor" | "iconShape" | "isHidden" | "banner"
+>;
+export type ResourceMove = Schemas["ResourceMoveParams"];
+export type DocumentCreate = Pick<Schemas["DocumentCreateParams"], "name" | "type" | "isHidden" | "isFullWidth">;
+export type DocumentChanges = Pick<Schemas["DocumentUpdateParams"], "name" | "isHidden" | "isFullWidth">;
+
 /** The image formats the asset library stores. */
 export const IMAGE_CONTENT_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
 export type ImageContentType = (typeof IMAGE_CONTENT_TYPES)[number];
@@ -73,8 +94,10 @@ export const TEMPLATES_ROOT_ID = "templates";
  * in-memory fake (src/lk/fake.ts) implements it for local dev without an
  * API key.
  *
- * Mostly reads. Write methods are added one at a time, as a charter-aware
- * write tool needs them, rather than guessed ahead.
+ * Reads, plus the writes the tools use: the charter-aware create tools and
+ * the small general ones (edit_page, edit_properties, edit_article,
+ * edit_tabs). Write methods are added as a tool needs them, rather than
+ * mirroring the whole API ahead of use.
  */
 export interface LegendKeeperClient {
     /** Which backend this is, so `ping` can say whether the data is real. */
@@ -118,7 +141,42 @@ export interface LegendKeeperClient {
         documents: { name: string; type: "page"; blocks: Block[] }[];
     }): Promise<Resource>;
     /** Changes only the fields given. */
-    updateResource(resourceId: string, changes: { tags?: string[]; isHidden?: boolean }): Promise<Resource>;
+    updateResource(resourceId: string, changes: ResourceChanges): Promise<Resource>;
+    /** Moves a resource, with its subtree, under another parent and/or among its siblings. */
+    moveResource(resourceId: string, move: ResourceMove): Promise<Resource>;
+    /**
+     * Moves a resource to the trash, where restoreResource can bring it back.
+     * One with children is refused unless `cascade`, which trashes them too.
+     */
+    deleteResource(resourceId: string, cascade: boolean): Promise<void>;
+    /** Brings a trashed resource back, with the descendants trashed along with it. */
+    restoreResource(resourceId: string): Promise<Resource>;
+
+    /** A new tab, appended after the others, empty. */
+    createDocument(resourceId: string, doc: DocumentCreate): Promise<LKDocument>;
+    /** Changes a tab's name or visibility; its content is not touched. */
+    updateDocument(resourceId: string, documentId: string, changes: DocumentChanges): Promise<LKDocument>;
+    /** Moves a tab, with its content, to the project's trash. */
+    deleteDocument(resourceId: string, documentId: string): Promise<void>;
+
+    /**
+     * The property writes, for the sidebar and for infoboxes alike. An
+     * infobox's take `ifMatch` (its page's version) and answer with the new
+     * one; a sidebar's ignore `ifMatch` and answer with no version.
+     */
+    /** Adds a property and returns the id it was given. */
+    createProperty(
+        host: PropertyHost,
+        property: PropertyCreate,
+        ifMatch?: string,
+    ): Promise<{ id: string; version?: string }>;
+    updateProperty(
+        host: PropertyHost,
+        propertyId: string,
+        changes: PropertyUpdate,
+        ifMatch?: string,
+    ): Promise<{ version?: string }>;
+    deleteProperty(host: PropertyHost, propertyId: string, ifMatch?: string): Promise<{ version?: string }>;
     /**
      * Gives an id to every block of a page that lacks one. Pages written in
      * the app before block ids existed lack them, and a block needs an id
@@ -174,4 +232,12 @@ export interface LegendKeeperClient {
     ): Promise<{ version: string }>;
     /** Removes a block and its subtree. The new version comes only from a fresh read. */
     deleteBlock(resourceId: string, documentId: string, blockId: string, ifMatch?: string): Promise<void>;
+    /** Moves a block with its subtree, which keeps its ids. Exactly one placement. */
+    moveBlock(
+        resourceId: string,
+        documentId: string,
+        blockId: string,
+        at: BlockPlacement,
+        ifMatch?: string,
+    ): Promise<{ version: string }>;
 }

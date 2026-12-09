@@ -25,13 +25,20 @@ import type {
     Block,
     BlockPlacement,
     DocumentBlocks,
+    DocumentChanges,
+    DocumentCreate,
     ImageContentType,
     LegendKeeperClient,
     LKDocument,
     MapFeature,
     PropertyBlock,
+    PropertyCreate,
+    PropertyHost,
+    PropertyUpdate,
     Resource,
+    ResourceChanges,
     ResourceListItem,
+    ResourceMove,
     Run,
     SearchResult,
     TimelineEvent,
@@ -440,6 +447,8 @@ export class FakeLegendKeeperClient implements LegendKeeperClient {
     readonly backend = "fake";
 
     private rows = new Map<string, Row>();
+    /** Trashed resources, with the delete that took them, so a restore brings back the same set. */
+    private trash = new Map<string, { row: Row; batch: number }>();
     /** Feeds the ids of resources, documents and blocks created by writes. */
     private created = 0;
 
@@ -633,14 +642,172 @@ export class FakeLegendKeeperClient implements LegendKeeperClient {
         return resource;
     }
 
-    async updateResource(
-        resourceId: string,
-        changes: { tags?: string[]; isHidden?: boolean },
-    ): Promise<Resource> {
+    async updateResource(resourceId: string, changes: ResourceChanges): Promise<Resource> {
         const { resource } = this.row(resourceId);
-        if (changes.tags) resource.tags = changes.tags;
-        if (changes.isHidden !== undefined) resource.isHidden = changes.isHidden;
+        const { banner, ...fields } = changes;
+        if (banner?.url !== undefined && banner.url !== null && !banner.url.startsWith(ASSET_HOST)) {
+            throw new Error(`VALIDATION_ERROR: ${banner.url} is not an image asset of this project`);
+        }
+        Object.assign(resource, Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)));
+        if (banner) resource.banner = { ...resource.banner, ...banner } as Resource["banner"];
         return resource;
+    }
+
+    async moveResource(resourceId: string, move: ResourceMove): Promise<Resource> {
+        const { resource } = this.row(resourceId);
+        const parentId = move.parentId === undefined ? resource.parentId : (move.parentId ?? undefined);
+        for (let at = parentId; at && at !== TEMPLATES_ROOT_ID; at = this.row(at).resource.parentId ?? undefined) {
+            if (at === resourceId) throw new Error("VALIDATION_ERROR: a resource cannot move under itself");
+        }
+        const siblings = [...this.rows.values()]
+            .map((r) => r.resource)
+            .filter((r) => r.id !== resourceId && (r.parentId ?? undefined) === parentId)
+            .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
+        const anchor = move.after ?? move.before;
+        let at = siblings.length;
+        if (anchor !== undefined) {
+            at = siblings.findIndex((r) => r.id === anchor);
+            if (at < 0) throw new Error(`VALIDATION_ERROR: ${anchor} is not a child of the destination parent`);
+            if (move.after !== undefined) at++;
+        }
+        siblings.splice(at, 0, resource);
+        // The fake can afford to re-rank every sibling; the API places one rank between two.
+        siblings.forEach((r, i) => (r.rank = `m${String(i).padStart(4, "0")}`));
+        resource.parentId = parentId;
+        return resource;
+    }
+
+    async deleteResource(resourceId: string, cascade: boolean): Promise<void> {
+        this.row(resourceId);
+        const doomed = [resourceId];
+        for (let i = 0; i < doomed.length; i++) {
+            for (const { resource } of this.rows.values()) if (resource.parentId === doomed[i]) doomed.push(resource.id);
+        }
+        if (doomed.length > 1 && !cascade) throw new Error("HAS_CHILDREN: the resource has children; pass cascade");
+        const batch = ++this.created;
+        for (const id of doomed) {
+            this.trash.set(id, { row: this.row(id), batch });
+            this.rows.delete(id);
+        }
+    }
+
+    async restoreResource(resourceId: string): Promise<Resource> {
+        const trashed = this.trash.get(resourceId);
+        if (!trashed) throw new Error(`NOT_DELETED: ${resourceId} is not in the trash`);
+        for (const [id, { row, batch }] of this.trash) {
+            if (batch !== trashed.batch) continue;
+            this.rows.set(id, row);
+            this.trash.delete(id);
+        }
+        const { resource } = trashed.row;
+        if (resource.parentId && resource.parentId !== TEMPLATES_ROOT_ID && !this.rows.has(resource.parentId)) {
+            resource.parentId = undefined;
+        }
+        return resource;
+    }
+
+    async createDocument(resourceId: string, doc: DocumentCreate): Promise<LKDocument> {
+        const row = this.row(resourceId);
+        const id = `${resourceId}d${++this.created}`;
+        const created: LKDocument = {
+            id,
+            name: doc.name,
+            type: doc.type,
+            rank: `z${this.created}`,
+            isHidden: doc.isHidden ?? false,
+            isFullWidth: doc.isFullWidth ?? false,
+            createdAt: STAMP,
+            updatedAt: STAMP,
+        };
+        row.resource.documents.push(created);
+        if (doc.type === "page" || doc.type === "blank") {
+            row.blocks.set(id, { id, version: "1", schema: 1, text: "", blocks: [] });
+        } else if (doc.type === "map") {
+            row.features.set(id, []);
+        } else if (doc.type === "time") {
+            row.timelines.set(id, { lanes: [], events: [] });
+        }
+        return created;
+    }
+
+    async updateDocument(resourceId: string, documentId: string, changes: DocumentChanges): Promise<LKDocument> {
+        const doc = this.document(resourceId, documentId);
+        Object.assign(doc, Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)));
+        return doc;
+    }
+
+    async deleteDocument(resourceId: string, documentId: string): Promise<void> {
+        const { resource } = this.row(resourceId);
+        this.document(resourceId, documentId);
+        resource.documents = resource.documents.filter((d) => d.id !== documentId);
+    }
+
+    private document(resourceId: string, documentId: string): LKDocument {
+        const doc = this.row(resourceId).resource.documents.find((d) => d.id === documentId);
+        if (!doc) throw new Error(`NOT_FOUND: no document ${documentId} in ${resourceId}`);
+        return doc;
+    }
+
+    async createProperty(
+        host: PropertyHost,
+        property: PropertyCreate,
+        ifMatch?: string,
+    ): Promise<{ id: string; version?: string }> {
+        const { list, bump } = await this.properties(host, ifMatch);
+        const { before, after, ...fields } = property;
+        const created = { ...structuredClone(fields), id: fields.id ?? `prop${++this.created}` } as PropertyBlock;
+        if (list.some((p) => p.id === created.id)) throw new Error(`DUPLICATE_ID: property ${created.id} exists`);
+        const anchor = after ?? before;
+        let at = list.length;
+        if (anchor !== undefined) {
+            at = list.findIndex((p) => p.id === anchor);
+            if (at < 0) throw new Error(`NOT_FOUND: no property ${anchor}`);
+            if (after !== undefined) at++;
+        }
+        list.splice(at, 0, created);
+        return { id: created.id!, version: bump() };
+    }
+
+    async updateProperty(
+        host: PropertyHost,
+        propertyId: string,
+        changes: PropertyUpdate,
+        ifMatch?: string,
+    ): Promise<{ version?: string }> {
+        const { list, bump } = await this.properties(host, ifMatch);
+        const property = list.find((p) => p.id === propertyId);
+        if (!property) throw new Error(`NOT_FOUND: no property ${propertyId}`);
+        const fields = Object.entries(structuredClone(changes)).filter(([, v]) => v !== undefined);
+        for (const [key] of fields) {
+            const allowed = ["title", "isTitleHidden", "isHidden", "rank"].includes(key) || key in property;
+            if (!allowed) throw new Error(`VALIDATION_ERROR: a ${property.kind} property has no field ${key}`);
+        }
+        Object.assign(property, Object.fromEntries(fields));
+        return { version: bump() };
+    }
+
+    async deleteProperty(host: PropertyHost, propertyId: string, ifMatch?: string): Promise<{ version?: string }> {
+        const { list, bump } = await this.properties(host, ifMatch);
+        const at = list.findIndex((p) => p.id === propertyId);
+        if (at < 0) throw new Error(`NOT_FOUND: no property ${propertyId}`);
+        list.splice(at, 1);
+        return { version: bump() };
+    }
+
+    /** The properties of a sidebar or an infobox, and how to mark the page changed after a write to them. */
+    private async properties(
+        host: PropertyHost,
+        ifMatch?: string,
+    ): Promise<{ list: PropertyBlock[]; bump: () => string | undefined }> {
+        if (!("infoboxId" in host)) return { list: this.row(host.resourceId).resource.properties, bump: () => undefined };
+        const doc = await this.unchanged(host.resourceId, host.documentId, ifMatch);
+        const { siblings, position } = this.locate(doc, host.infoboxId);
+        const infobox = siblings[position];
+        if (infobox.kind !== "infobox") throw new Error(`NOT_FOUND: block ${host.infoboxId} is not an infobox`);
+        return {
+            list: infobox.rows,
+            bump: () => (doc.version = String(Number(doc.version) + 1)),
+        };
     }
 
     async assignBlockIds(resourceId: string, documentId: string): Promise<void> {
@@ -722,6 +889,44 @@ export class FakeLegendKeeperClient implements LegendKeeperClient {
         const { siblings, position } = this.locate(doc, blockId);
         siblings.splice(position, 1);
         doc.version = String(Number(doc.version) + 1);
+    }
+
+    async moveBlock(
+        resourceId: string,
+        documentId: string,
+        blockId: string,
+        at: BlockPlacement,
+        ifMatch?: string,
+    ): Promise<{ version: string }> {
+        const doc = await this.unchanged(resourceId, documentId, ifMatch);
+        const { siblings, position } = this.locate(doc, blockId);
+        const [block] = siblings.splice(position, 1);
+        const within = (id: string) => {
+            try {
+                this.locate({ ...doc, blocks: [block] }, id);
+                return true;
+            } catch {
+                return false;
+            }
+        };
+        const anchor = at.after ?? at.before ?? at.parent;
+        if (anchor === undefined || anchor === blockId || within(anchor)) {
+            siblings.splice(position, 0, block);
+            throw new Error("INVALID_CONTENT: a block cannot move into itself, and needs one placement");
+        }
+        const place = this.locate(doc, anchor);
+        if (at.parent !== undefined) {
+            const parent = place.siblings[place.position];
+            if (!("children" in parent) || !parent.children) {
+                siblings.splice(position, 0, block);
+                throw new Error(`INVALID_CONTENT: block ${at.parent} holds no blocks`);
+            }
+            (parent.children as Block[]).push(block);
+        } else {
+            place.siblings.splice(at.after !== undefined ? place.position + 1 : place.position, 0, block);
+        }
+        doc.version = String(Number(doc.version) + 1);
+        return { version: doc.version };
     }
 
     /** The document, or a throw if it changed since `ifMatch`. */
